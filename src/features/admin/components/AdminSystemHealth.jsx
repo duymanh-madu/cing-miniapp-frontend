@@ -1,3 +1,4 @@
+import AdminOaControlCenterV1 from "./AdminOaControlCenterV1.jsx";
 import { useEffect, useState } from "react";
 import apiClient from "@/infra/api/apiClient";
 
@@ -398,7 +399,7 @@ function JobsTable({ title, jobs, type, onRetry, onAccept, onRemove }) {
   );
 }
 
-export default function AdminSystemHealth({ token }) {
+function AdminSystemHealthContent({ token }) {
   const [health, setHealth] = useState(null);
   const [crmStats, setCrmStats] = useState(null);
   const [iposStats, setIposStats] = useState(null);
@@ -767,5 +768,18 @@ export default function AdminSystemHealth({ token }) {
         </div>
       </div>
     </div>
+  );
+}
+
+
+export default function AdminSystemHealth(props) {
+  return (
+    <>
+      <AdminSystemHealthContent {...props} />
+      <AdminOaControlCenterV1
+        token={props.token}
+        apiClient={apiClient}
+      />
+    </>
   );
 }
