@@ -1,5 +1,8 @@
 import { buildKdsUiSnapshot, sameBranch } from "./cingKdsUiDataAdapterV1.js";
 
+const HOLD="KDS_OPS_RECOVERY_HOLD";
+const authorityError=code=>/^KDS_OPS_(FORBIDDEN|UNAUTHORIZED|SOURCE_STALE|READ_DISABLED|POLICY_REQUIRED|RECOVERY_HOLD)$/.test(code||"");
+
 export function adaptKdsOperationsSnapshotV1(data, branch) {
   if (!data?.success || !sameBranch(data.branch, branch) ||
       !Array.isArray(data.history) || !Array.isArray(data.alerts) || !Array.isArray(data.performance) ||
@@ -22,7 +25,18 @@ export function adaptKdsOperationsSnapshotV1(data, branch) {
     return bill;
   });
   if(data.bills && [...snapshot.preparation,...snapshot.serving].some(c=>!seen.has(c.cup_id)))throw new Error("KDS_BILL_INVALID");
-  return {...snapshot,bills,source_cancellations:cancellations,history_range:data.history_range,duration_filter:data.duration_filter, history:data.history, policy:data.policy, sampled_at:data.sampled_at,
+  const recovered=data.recovered_history===undefined?[]:data.recovered_history;
+  if(!Array.isArray(recovered) || (recovered.length && data.capabilities?.can_report!==true))throw new Error("KDS_RECOVERY_HISTORY_INVALID");
+  const historyIds=new Set([...data.history.map(r=>r.order_id),...bills.map(b=>b.order_id),...snapshot.preparation.map(c=>c.order_id),...snapshot.serving.map(c=>c.order_id)]);
+  for(const row of recovered){
+    if(!row || typeof row.order_id!=="string" || !row.order_id || historyIds.has(row.order_id) || !sameBranch(row,branch) ||
+      row.completion_basis!=="historical_recovery" || row.duration_minutes!==null || row.sla_severity!==null || row.completed_at!=null ||
+      !Number.isSafeInteger(row.cup_count) || !Number.isSafeInteger(row.recovered_cup_count) || row.recovered_cup_count<1 || row.cup_count<row.recovered_cup_count ||
+      !Number.isFinite(Date.parse(row.started_at)) || !Number.isFinite(Date.parse(row.recovery_recorded_at)) ||
+      Date.parse(row.recovery_recorded_at)<Date.parse(row.started_at) || Date.parse(row.recovery_recorded_at)>Date.parse(data.sampled_at))throw new Error("KDS_RECOVERY_HISTORY_INVALID");
+    historyIds.add(row.order_id);
+  }
+  return {...snapshot,bills,recovered_history:recovered,source_cancellations:cancellations,history_range:data.history_range,duration_filter:data.duration_filter, history:data.history, policy:data.policy, sampled_at:data.sampled_at,
     canReport:data.capabilities?.can_report === true,transitionsEnabled:enabled,
     preparation:snapshot.preparation.map(x=>({...x,transition_ready:enabled && data.capabilities?.can_prepare !== false && x.version !== null})),
     serving:snapshot.serving.map(x=>({...x,transition_ready:enabled && data.capabilities?.can_serve !== false && x.version !== null}))};
@@ -37,11 +51,23 @@ export function createKdsOperationsSessionV1({api,branch,onState,
   let active=false,epoch=0,timer=null,inflight=null,dirty=false,snapshot=null;
   const mutations=new Map();
   const pendingActions=new Map();
-  let failures=0;
+  let failures=0,hold=false,holdGeneration=0,lastSample=-Infinity;
   let historyRange={};
   let state={loading:false,connectionState:"offline",error:"",snapshot:null,busyCupIds:[]};
   function publish(patch) { state={...state,...patch}; if(active) onState(state); }
-  function later() { if(active) timer=schedule(()=>{timer=null;refresh();},Math.min(30000,intervalMs*(2**Math.min(failures,4)))); }
+  function later() { if(active && timer===null) timer=schedule(()=>{timer=null;refresh();},Math.min(30000,intervalMs*(2**Math.min(failures,4)))); }
+  function enterHold(){
+    hold=true;holdGeneration++;streamHealthy=false;snapshot=null;
+    publish({snapshot:null,loading:false,connectionState:"offline",error:HOLD,syncNotice:""});
+  }
+  function acceptSnapshot(data){
+    const next=adaptKdsOperationsSnapshotV1(data,branch);
+    const sampled=Date.parse(next.sampled_at);
+    if(sampled<lastSample)return false;
+    snapshot=next;lastSample=sampled;failures=0;
+    publish({snapshot,loading:false,connectionState:"online",error:"",syncNotice:streamHealthy?"":"Đang dùng kết nối dự phòng để duy trì đồng bộ."});
+    return true;
+  }
   async function refresh() {
     if(!active) return;
     if(timer!==null) {cancel(timer);timer=null;}
@@ -53,18 +79,21 @@ export function createKdsOperationsSessionV1({api,branch,onState,
       do {
         dirty=false;
         if(!snapshot) publish({loading:true});
+        const generation=holdGeneration;
         try {
           const data=await api.snapshot(branch,historyRange,controller.signal);
           if(!active || epoch!==session) return;
-          if(snapshot && Date.parse(data.sampled_at)<Date.parse(snapshot.sampled_at))return;
-          snapshot=adaptKdsOperationsSnapshotV1(data,branch);
-          failures=0;
-          publish({snapshot,loading:false,connectionState:"online",error:"",syncNotice:streamHealthy?"":"Đang dùng kết nối dự phòng để duy trì đồng bộ."});
+          if(generation!==holdGeneration)continue;
+          if(hold && Date.parse(data.sampled_at)<=lastSample){publish({loading:false});continue;}
+          if(acceptSnapshot(data))hold=false;
         } catch(e) {
           if(!active || epoch!==session) return;
           failures++;
+          if(generation!==holdGeneration)continue;
           const code=e?.response?.data?.code;
-          const authority=/^KDS_OPS_(FORBIDDEN|UNAUTHORIZED|SOURCE_STALE|READ_DISABLED|POLICY_REQUIRED)$/.test(code||"");
+          if(code===HOLD){enterHold();continue;}
+          if(hold){publish({snapshot:null,loading:false,connectionState:"offline",error:HOLD,syncNotice:""});continue;}
+          const authority=authorityError(code);
           if(authority || !api.events) snapshot=null;
           publish({snapshot,loading:false,connectionState:"offline",syncNotice:snapshot?"Đang nối lại kết nối. Dữ liệu giữ nguyên; thao tác tạm khóa.":"",
             error:snapshot?"":/^KDS_OPS_[A-Z_]+$/.test(code||"")?code:"KDS_OPS_UNAVAILABLE"});
@@ -75,7 +104,7 @@ export function createKdsOperationsSessionV1({api,branch,onState,
     try {await running;} finally { if(inflight?.promise===running) inflight=null; if(active && epoch===session && (!api.events || !streamHealthy)) later(); }
   }
   async function transition(command) {
-    if(!active || state.connectionState!=="online" || mutations.has(command.cup_id) || !snapshot?.transitionsEnabled) throw new Error("KDS_MUTATION_DISABLED");
+    if(!active || hold || state.connectionState!=="online" || mutations.has(command.cup_id) || !snapshot?.transitionsEnabled) throw new Error("KDS_MUTATION_DISABLED");
     const cup=[...snapshot.preparation,...snapshot.serving].find(x=>x.cup_id===command.cup_id);
     const next={pending:"prepared",preparing:"prepared",prepared:"served"};
     if(!cup?.transition_ready || cup.order_id!==command.order_id || next[cup.status]!==command.target_status)
@@ -95,6 +124,7 @@ export function createKdsOperationsSessionV1({api,branch,onState,
       if(result?.success!==true) throw new Error("KDS_MUTATION_UNCONFIRMED");
       pendingActions.delete(cup.cup_id);
     } catch(e) {
+      if(active && epoch===session && e?.response?.data?.code===HOLD)enterHold();
       if(e?.response?.status && e.response.status<500) pendingActions.delete(cup.cup_id);
       // For an ambiguous timeout, keep exactly the same idempotency key.
       throw e;
@@ -104,7 +134,7 @@ export function createKdsOperationsSessionV1({api,branch,onState,
     }
   }
   async function transitionBill({order_id,target_status}) {
-    if(!active || state.connectionState!=="online" || !snapshot?.transitionsEnabled || !api.billTransition)
+    if(!active || hold || state.connectionState!=="online" || !snapshot?.transitionsEnabled || !api.billTransition)
       throw new Error("KDS_MUTATION_DISABLED");
     const bill=snapshot.bills.find(b=>b.order_id===order_id);
     if(!bill || !bill.cups.length || !["prepared","served"].includes(target_status) ||
@@ -129,6 +159,7 @@ export function createKdsOperationsSessionV1({api,branch,onState,
       if(result?.success!==true)throw new Error("KDS_MUTATION_UNCONFIRMED");
       pendingActions.delete(key);
     } catch(e) {
+      if(active && epoch===startedEpoch && e?.response?.data?.code===HOLD)enterHold();
       if(e?.response?.status && e.response.status<500)pendingActions.delete(key);
       throw e;
     } finally {
@@ -144,14 +175,16 @@ export function createKdsOperationsSessionV1({api,branch,onState,
         const startEpoch=epoch;
         void api.events(branch,()=>historyRange,streamAbort.signal, async(data)=>{
           if(!active || startEpoch!==epoch)return;
-          try{streamHealthy=true;if(timer!==null){cancel(timer);timer=null;}if(snapshot && Date.parse(data.sampled_at)<Date.parse(snapshot.sampled_at))return;
-          snapshot=adaptKdsOperationsSnapshotV1(data,branch);failures=0;
-            publish({snapshot,loading:false,connectionState:"online",error:"",syncNotice:streamHealthy?"":"Đang dùng kết nối dự phòng để duy trì đồng bộ."});}
+          if(hold){if(!inflight && timer===null)void refresh();return;}
+          try{streamHealthy=true;if(timer!==null){cancel(timer);timer=null;}
+            acceptSnapshot(data);}
           catch{snapshot=null;publish({snapshot:null,loading:false,connectionState:"offline",error:"KDS_OPS_UNAVAILABLE"});throw new Error("KDS_SNAPSHOT_INVALID");}
         },(reason={})=>{
           if(active && startEpoch===epoch){streamHealthy=false;
             if(reason.code==="KDS_OPS_FORBIDDEN")historyRange={};
-            const authority=/^KDS_OPS_(FORBIDDEN|UNAUTHORIZED|SOURCE_STALE|READ_DISABLED|POLICY_REQUIRED)$/.test(reason.code||"");
+            if(reason.code===HOLD){const first=!hold;enterHold();if(first)void refresh();else later();return;}
+            if(hold){later();return;}
+            const authority=authorityError(reason.code);
             if(authority)snapshot=null;
             publish({snapshot,loading:false,connectionState:"offline",error:authority?reason.code:"",
               syncNotice:snapshot?"Đang khôi phục kết nối; dữ liệu được giữ nguyên.":""});
@@ -159,15 +192,15 @@ export function createKdsOperationsSessionV1({api,branch,onState,
           }
         });
       }
-      if(api.events){publish({loading:!snapshot});return;}
+      if(api.events){publish({snapshot:null,loading:true,connectionState:"offline",error:hold?HOLD:"",busyCupIds:[],syncNotice:""});if(hold)return refresh();return;}
       return refresh();},
     refresh,transition,
     reconnect() {this.stop();return this.start();},
     setHistoryRange(value) {historyRange={...value};
       if(api.events){this.stop();return this.start();}return refresh();},
-    disconnect() {streamAbort?.abort();streamAbort=null;epoch++;dirty=false;if(timer!==null)cancel(timer);timer=null;
+    disconnect() {streamHealthy=false;streamAbort?.abort();streamAbort=null;epoch++;dirty=false;if(timer!==null)cancel(timer);timer=null;
       inflight?.abort();inflight=null;for(const controller of mutations.values())controller.abort();mutations.clear();snapshot=null;
-      publish({snapshot:null,loading:false,connectionState:"offline",error:"KDS_OPS_UNAVAILABLE",busyCupIds:[]});},
+      publish({snapshot:null,loading:false,connectionState:"offline",error:hold?HOLD:"KDS_OPS_UNAVAILABLE",busyCupIds:[]});},
     stop() {streamHealthy=false;streamAbort?.abort();streamAbort=null;active=false;epoch++;dirty=false; if(timer!==null)cancel(timer);timer=null;
       inflight?.abort();inflight=null;for(const controller of mutations.values())controller.abort();mutations.clear();snapshot=null;},
   };

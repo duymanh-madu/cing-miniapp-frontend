@@ -38,6 +38,7 @@ const NEXT = {
 };
 
 function formatMinutes(value) {
+  if (value == null || value === "") return "—";
   const minutes = Number(value);
 
   if (!Number.isFinite(minutes) || minutes < 0) {
@@ -407,9 +408,10 @@ export default function CingKdsProPage({
             ) : performance.map((item, i) => (
               <div className="ckds-performance" key={i}>
                 <div>
-                  <span>Đơn hoàn thành</span>
+                  <span>Đơn có thời lượng đo được</span>
                   <strong>{item.completed_orders}</strong>
                 </div>
+                {item.recovered_completed_orders != null && <div><span>Đơn phục hồi lịch sử (ngoài SLA)</span><strong>{item.recovered_completed_orders}</strong></div>}
                 <div>
                   <span>Trung bình</span>
                   <strong>{formatMinutes(item.avg_minutes)}</strong>

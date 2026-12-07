@@ -70,6 +70,7 @@ export default function CingKdsOperationsContainerV1({token,role=""}) {
   const canReport=String(role).toLowerCase()==="super_admin" && snapshot?.canReport===true;
   useEffect(()=>{if(workspaceView==="reports" && !canReport)setWorkspaceView("operations");},[workspaceView,canReport]);
   const status=kdsOperationsStatusV1(sessionState.error);
+  const recoveryHold=sessionState.error==="KDS_OPS_RECOVERY_HOLD";
   async function transition(command) {
     setNotice("");
     try {await session.current?.transition(command);}
@@ -81,7 +82,7 @@ export default function CingKdsOperationsContainerV1({token,role=""}) {
     catch {setNotice("Chưa xác nhận hoàn tất bill. Đã yêu cầu đồng bộ lại; kiểm tra trạng thái trước khi thử tiếp.");}
   }
   async function savePolicy(event) {
-    event.preventDefault();if(!branch || saving)return;
+    event.preventDefault();if(!branch || saving || recoveryHold)return;
     setSaving(true);setNotice("");
     try {
       await apiClient.put("/admin/kds/policy",{warning_minutes:Number(policy.warning),critical_minutes:Number(policy.critical)},
@@ -106,7 +107,7 @@ export default function CingKdsOperationsContainerV1({token,role=""}) {
     </nav>}
     {sessionState.syncNotice && <p role="status" className="ckds-banner">{sessionState.syncNotice}</p>}
     {notice && <p role="status" className="ckds-banner">{notice}</p>}
-    {sessionState.error && !status.hold && <p role={status.hold?"status":"alert"} className={`ckds-banner${status.hold?"":" error"}`}>
+    {sessionState.error && (!status.hold || recoveryHold) && <p role={status.hold?"status":"alert"} className={`ckds-banner${status.hold?"":" error"}`}>
       {status.message}
     </p>}
     {workspaceView==="access" && branch?.can_manage_policy && <form onSubmit={savePolicy} className="ckds-live-controls">
@@ -116,7 +117,7 @@ export default function CingKdsOperationsContainerV1({token,role=""}) {
       <label>Nghiêm trọng sau (phút) <input type="number" min="2" max="1440" required value={policy.critical}
         placeholder={snapshot?.policy?.critical_minutes || "Nhập ngưỡng"}
         onChange={e=>setPolicy({...policy,critical:e.target.value})}/></label>
-      <button disabled={saving} type="submit">{saving?"Đang lưu…":"Lưu SLA"}</button>
+      <button disabled={saving || recoveryHold} type="submit">{saving?"Đang lưu…":"Lưu SLA"}</button>
     </form>}
     {workspaceView==="operations" && snapshot?.source_cancellations?.length>0 && <details className="ckds-source-cancellations" open>
       <summary>Nguồn iPOS vừa giảm/hủy {snapshot.source_cancellations.length} món · kiểm tra trước khi tiếp tục pha/trả</summary>
@@ -130,15 +131,15 @@ export default function CingKdsOperationsContainerV1({token,role=""}) {
       allowReports={canReport}
       snapshotReady={Boolean(snapshot)}
       onRefresh={()=>session.current?.refresh()}
-      onTransitionBill={snapshot?.transitionsEnabled?transitionBill:null}
-      onTransition={snapshot?.transitionsEnabled?transition:null}
+      onTransitionBill={!recoveryHold && snapshot?.transitionsEnabled?transitionBill:null}
+      onTransition={!recoveryHold && snapshot?.transitionsEnabled?transition:null}
       previewMessage={sessionState.error && status.hold?status.message:"Đang chờ cấp quyền và mở dữ liệu vận hành cho chi nhánh."}/>
     </div>
-    {workspaceView==="access" && String(role).toLowerCase()==="super_admin" && (branch||managementBranch) && <CingKdsAccessPanelV1 token={token} branch={branch||managementBranch}/>}
+    {workspaceView==="access" && String(role).toLowerCase()==="super_admin" && (branch||managementBranch) && <CingKdsAccessPanelV1 token={token} branch={branch||managementBranch} recoveryHold={recoveryHold}/>}
     {workspaceView==="reports" && canReport && snapshot && <section className="ckds-panel">
       <h2>Báo cáo và lịch sử hoàn thành</h2>
-      <p>Lọc theo ngày hoàn thành, tối đa 31 ngày mỗi lần. File CSV mở được bằng Excel.</p>
-      <div className="ckds-live-controls">{[["summary","Xuất tổng hợp"],["completed","Xuất chi tiết hóa đơn"],["active","Xuất đơn đang phục vụ"]].map(([kind,label])=>
+      <p>Lọc theo khoảng lịch sử, tối đa 31 ngày mỗi lần. Lịch sử phục hồi không phải thời điểm trả đồ và không tính vào SLA. File CSV mở được bằng Excel.</p>
+      <div className="ckds-live-controls">{[["summary","Xuất tổng hợp"],["completed","Xuất chi tiết hóa đơn"],["active","Xuất đơn đang phục vụ"],["recovered","Xuất lịch sử phục hồi"]].map(([kind,label])=>
         <button key={kind} type="button" disabled={sessionState.connectionState!=="online" || sessionState.loading || !snapshot.history_range}
           onClick={()=>{try{downloadKdsCsvV1(snapshot,kind);}catch{setNotice("Chưa thể xuất báo cáo. Hãy đồng bộ dữ liệu trước.");}}}>{label} (CSV)</button>)}</div>
       <p>Khoảng dữ liệu đã áp dụng: {snapshot.history_range?`${new Date(snapshot.history_range.from).toLocaleString("vi-VN")} → ${new Date(snapshot.history_range.to).toLocaleString("vi-VN")}`:"Đang tải"}</p>
@@ -161,6 +162,14 @@ export default function CingKdsOperationsContainerV1({token,role=""}) {
         <td>{row.tran_no || row.order_id}</td><td>{new Date(row.completed_at).toLocaleString("vi-VN")}</td>
         <td>{Number(row.duration_minutes).toFixed(1)} phút</td><td>{row.cup_count}</td>
       </tr>)}</tbody></table></div>:<p>Không có đơn hoàn thành trong khoảng đã chọn.</p>}
+      <h3>Lịch sử phục hồi (không tính SLA)</h3>
+      <p>Thời gian dưới đây là lúc ghi nhận phục hồi, không phải thời gian trả đồ. Bộ lọc thời lượng không bao gồm đơn chưa biết thời lượng.</p>
+      {snapshot.recovered_history?.length ? <div className="ckds-history-table"><table><thead><tr>
+        <th>Hóa đơn</th><th>Ghi nhận phục hồi</th><th>Số món phục hồi / tổng số món</th><th>Thời lượng SLA</th>
+      </tr></thead><tbody>{snapshot.recovered_history.map(row=><tr key={row.order_id}>
+        <td>{row.tran_no || row.order_id}</td><td>{new Date(row.recovery_recorded_at).toLocaleString("vi-VN")}</td>
+        <td>{row.recovered_cup_count} / {row.cup_count}</td><td>Không xác định</td>
+      </tr>)}</tbody></table></div>:<p>Không có đơn phục hồi trong kết quả này.</p>}
     </section>}
   </section>;
 }
