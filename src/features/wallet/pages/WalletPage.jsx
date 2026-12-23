@@ -1,3 +1,4 @@
+import WalletCompatibilityTitle from "../components/WalletCompatibilityTitle";
 import PayosAccess from "../components/PayosAccess";
 import {
   useNavigate,
@@ -86,9 +87,7 @@ export default function WalletPage() {
             CING HU TANG KINH BẮC
           </p>
 
-          <h1>
-            Cing Wallet
-          </h1>
+          <WalletCompatibilityTitle />
         </div>
 
         {refreshing && (
