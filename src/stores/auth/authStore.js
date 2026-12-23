@@ -1,3 +1,4 @@
+import { financial } from "./financial.mjs";
 import {
   create,
 } from "zustand";
@@ -27,6 +28,13 @@ const useAuthStore =
 
       ...defaultState,
 
+      financial,
+      exchangeFinancial(action, proof, eventProof) {
+        const {authenticated,profile}=useAuthStore.getState();
+        if(!authenticated || !profile?.id) throw Error('FINANCIAL_HOLD');
+        return financial.exchange(action,proof,profile.id,eventProof);
+      },
+
       setSession:
         ({
           accessToken,
@@ -34,6 +42,7 @@ const useAuthStore =
           profile,
         }) => {
 
+          void financial.clear().catch(() => {});
           set({
 
             authenticated:
@@ -57,6 +66,7 @@ const useAuthStore =
           profile
         ) => {
 
+          void financial.clear().catch(() => {});
           set({
 
             profile:
@@ -69,6 +79,7 @@ const useAuthStore =
       clearSession:
         () => {
 
+          void financial.clear().catch(() => {});
           set({
             ...defaultState,
           });

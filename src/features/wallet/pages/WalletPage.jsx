@@ -1,3 +1,4 @@
+import PayosAccess from "../components/PayosAccess";
 import {
   useNavigate,
 } from "react-router-dom";
@@ -13,6 +14,8 @@ import WalletStatement
 
 import WalletTopupPanel
   from "../components/WalletTopupPanel";
+
+import PayosWalletSection, {usePayosWallet} from "../components/PayosWalletSection";
 
 import "./wallet-page.css";
 
@@ -39,8 +42,11 @@ export default function WalletPage() {
     error,
 
     topup,
+    refresh,
   } =
     useWalletController();
+
+  const payos = usePayosWallet({legacyBusy: Boolean(topup.submitting || topup.pendingTopup), refreshOverview: refresh});
 
   const hasBalance =
     Number.isSafeInteger(
@@ -290,6 +296,9 @@ export default function WalletPage() {
         }
       />
 
+
+      <PayosAccess active={payos.visible} legacyBusy={Boolean(topup.submitting || topup.pendingTopup)} />
+      <PayosWalletSection controller={payos} amount={Number(topup.amountInput)} legacyBusy={Boolean(topup.submitting || topup.pendingTopup)} />
 
       <WalletStatement
         transactions={
